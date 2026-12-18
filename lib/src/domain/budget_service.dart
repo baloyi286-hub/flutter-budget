@@ -31,7 +31,7 @@ class BudgetService extends ChangeNotifier {
     _items=await _repository.loadItems()??<BudgetItem>[];
     _history=await _repository.loadHistory();
     _cycleMonth=stored==null?target:DateTime.tryParse('$stored-01')??target;
-    if(_key(_cycleMonth)!=_key(target)){
+    if(_cycleMonth.isBefore(target)){
       await _prepareCycle(target,stored:stored);
     }else if(stored==null&&cloudEnabled){
       await _prepareCycle(target,stored:stored);
@@ -109,7 +109,7 @@ class BudgetService extends ChangeNotifier {
     if(_syncing)return;_syncing=true;
     try{
       final target=_cycleFor(DateTime.now());
-      if(_key(_cycleMonth)!=_key(target))await _prepareCycle(target,stored:_key(_cycleMonth));
+      if(_cycleMonth.isBefore(target))await _prepareCycle(target,stored:_key(_cycleMonth));
       if(!cloudEnabled)return;
       final cycle=_key(_cycleMonth);final remote=await cloud!.loadMonth(cycle);
       if(remote==null){await cloud!.upsertItems(cycle,_items);}
@@ -124,6 +124,66 @@ class BudgetService extends ChangeNotifier {
       }
       _history=await cloud!.loadHistoryText();await _saveLocal();_online=true;
     }catch(_){_online=false;}finally{_syncing=false;notifyListeners();}
+  }
+
+  // User-initiated rollover can be run before the 22nd. Once the next
+  // month is selected, automatic synchronization must not move backwards.
+  DateTime get nextRolloverMonth=>DateTime(_cycleMonth.year,_cycleMonth.month+1);
+
+  Future<int> rolloverNow() async{
+    if(_syncing)throw StateError('A budget sync is running. Try again.');
+    if(!cloudEnabled)throw StateError('Connect to Supabase before rolling over.');
+    _syncing=true;
+    try{
+      final source=_cycleMonth;
+      final destination=nextRolloverMonth;
+      final sourceKey=_key(source);
+      final destinationKey=_key(destination);
+
+      // Read the authoritative cloud version and never replace a budget
+      // that already exists, including an intentionally empty one.
+      final current=await cloud!.loadMonth(sourceKey);
+      if(current==null)throw StateError('Current budget was not found in Supabase.');
+      final existing=await cloud!.loadMonth(destinationKey);
+      if(existing!=null){
+        throw StateError('${DateFormat('MMMM yyyy').format(destination)} already exists. Nothing was overwritten.');
+      }
+
+      // Archive the original statuses before creating unpaid copies.
+      await cloud!.archiveMonth(sourceKey,current);
+      final live=current.where((i)=>!i.deleted).toList();
+      final timestamp=DateTime.now().toUtc();
+      final next=live.map((i)=>i.copyWith(
+        paid:false,updatedAt:timestamp,
+      )).toList();
+
+      if(next.isNotEmpty){
+        await cloud!.upsertItems(destinationKey,next);
+      }else{
+        // There are no live items to copy. Do not advance into a month
+        // that has not been created in the database.
+        throw StateError('No active items to roll over.');
+      }
+
+      _items=next;
+      _cycleMonth=destination;
+      _online=true;
+      await _saveLocal();
+      // The cloud archive is already present. This updates local history too.
+      await _archive(sourceKey,current);
+      for(final item in next){
+        try{
+          await cloud!.logEvent(destinationKey,item.id,'ROLLED OVER',
+            details:_details(item));
+        }catch(_){}
+      }
+      try{_history=await cloud!.loadHistoryText();await _saveLocal();}catch(_){}
+      notifyListeners();
+      return next.length;
+    }finally{
+      _syncing=false;
+      notifyListeners();
+    }
   }
 
   Future<void> _syncCycle(String cycle) async{
