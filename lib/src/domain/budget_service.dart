@@ -142,28 +142,37 @@ class BudgetService extends ChangeNotifier {
 
       // Read the authoritative cloud version and never replace a budget
       // that already exists, including an intentionally empty one.
-      final current=await cloud!.loadMonth(sourceKey);
-      if(current==null)throw StateError('Current budget was not found in Supabase.');
+      final cloudCurrent=await cloud!.loadMonth(sourceKey);
+      if(cloudCurrent==null)throw StateError('Current budget was not found in Supabase.');
       final existing=await cloud!.loadMonth(destinationKey);
       if(existing!=null){
         throw StateError('${DateFormat('MMMM yyyy').format(destination)} already exists. Nothing was overwritten.');
       }
 
+      // Include any changes still cached locally on this device, resolving
+      // conflicts by updated_at before capturing the source-month snapshot.
+      final merged=<String,BudgetItem>{for(final item in cloudCurrent)item.id:item};
+      final uploads=<BudgetItem>[];
+      for(final local in _items){
+        final remote=merged[local.id];
+        if(remote==null||_stamp(local).isAfter(_stamp(remote))){
+          merged[local.id]=local;
+          uploads.add(local);
+        }
+      }
+      if(uploads.isNotEmpty)await cloud!.upsertItems(sourceKey,uploads);
+      final current=merged.values.toList();
+      final live=current.where((i)=>!i.deleted).toList();
+      if(live.isEmpty)throw StateError('No active items to roll over.');
+
       // Archive the original statuses before creating unpaid copies.
       await cloud!.archiveMonth(sourceKey,current);
-      final live=current.where((i)=>!i.deleted).toList();
       final timestamp=DateTime.now().toUtc();
       final next=live.map((i)=>i.copyWith(
         paid:false,updatedAt:timestamp,
       )).toList();
 
-      if(next.isNotEmpty){
-        await cloud!.upsertItems(destinationKey,next);
-      }else{
-        // There are no live items to copy. Do not advance into a month
-        // that has not been created in the database.
-        throw StateError('No active items to roll over.');
-      }
+      await cloud!.upsertItems(destinationKey,next);
 
       _items=next;
       _cycleMonth=destination;
