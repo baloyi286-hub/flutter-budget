@@ -22,6 +22,7 @@ class BudgetPage extends StatefulWidget {
 class _BudgetPageState extends State<BudgetPage> {
   final _money = NumberFormat.currency(locale:'en_ZA',symbol:'R',decimalDigits:0);
   int _tab=0;
+  bool _rollingOver=false;
   @override void initState(){
     super.initState();
     widget.service.addListener(_refresh);
@@ -40,6 +41,11 @@ class _BudgetPageState extends State<BudgetPage> {
         title:Text(_tab==0?'MONTHLY BUDGET':'GROCERIES',style:const TextStyle(fontWeight:FontWeight.w700,letterSpacing:2)),
         actions:[
           if(_tab==0)IconButton(tooltip:'Test notifications',onPressed:_testNotification,icon:const Icon(Icons.notifications_active_outlined)),
+          if(_tab==0)IconButton(
+            tooltip:'Roll over to next month',
+            onPressed:_rollingOver?null:_rolloverDialog,
+            icon:const Icon(Icons.event_repeat),
+          ),
           if(_tab==0)IconButton(tooltip:'History',onPressed:_showHistory,icon:const Icon(Icons.history)),
           PopupMenuButton<String>(
             tooltip:'Account',
@@ -68,6 +74,17 @@ class _BudgetPageState extends State<BudgetPage> {
         constraints:const BoxConstraints(maxWidth:900),
         child:ListView(physics:const AlwaysScrollableScrollPhysics(),padding:const EdgeInsets.fromLTRB(16,22,16,90),children:[
           _Hero(month:s.monthTitle,total:s.dueTotal+s.paidTotal,money:_money),
+          const SizedBox(height:10),
+          Align(
+            alignment:Alignment.centerRight,
+            child:OutlinedButton.icon(
+              onPressed:_rollingOver?null:_rolloverDialog,
+              icon:_rollingOver
+                ?const SizedBox(width:16,height:16,child:CircularProgressIndicator(strokeWidth:2))
+                :const Icon(Icons.event_repeat),
+              label:Text(_rollingOver?'Rolling over...':'Roll Over'),
+            ),
+          ),
           const SizedBox(height:18),
           _BudgetGroup(
             title:s.monthTitle.toUpperCase(),
@@ -105,6 +122,52 @@ class _BudgetPageState extends State<BudgetPage> {
       )),
       ),
     );
+  }
+
+  Future<void> _rolloverDialog() async{
+    if(_rollingOver)return;
+    final service=widget.service;
+    final from=service.monthTitle;
+    final to=DateFormat('MMMM yyyy').format(service.nextRolloverMonth);
+    final items=[...service.dueItems,...service.paidItems];
+    final confirmed=await showDialog<bool>(
+      context:context,
+      builder:(dialogContext)=>AlertDialog(
+        title:const Text('Roll over budget?'),
+        content:Text(
+          'Archive $from and copy ${items.length} non-deleted items into $to? '
+          'All copied items will be marked unpaid. Their amounts, categories, '
+          'notes, dates and reminders will stay the same. '
+          'This will not overwrite an existing $to budget.',
+        ),
+        actions:[
+          TextButton(onPressed:()=>Navigator.pop(dialogContext,false),
+            child:const Text('Cancel')),
+          FilledButton.icon(
+            onPressed:()=>Navigator.pop(dialogContext,true),
+            icon:const Icon(Icons.event_repeat),
+            label:const Text('Confirm rollover'),
+          ),
+        ],
+      ),
+    );
+    if(confirmed!=true||!mounted)return;
+    setState(()=>_rollingOver=true);
+    try{
+      final count=await service.rolloverNow();
+      if(mounted){
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content:Text('Rolled $count items into $to. The $from budget is archived.'),
+        ));
+      }
+    }catch(e){
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content:Text('Rollover not completed: $e'),
+        duration:const Duration(seconds:8),
+      ));
+    }finally{
+      if(mounted)setState(()=>_rollingOver=false);
+    }
   }
 
   Future<void> _signOut() async{
